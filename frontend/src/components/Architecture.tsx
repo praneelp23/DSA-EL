@@ -36,15 +36,15 @@ export const Architecture: React.FC = () => {
       icon: Layers,
       title: 'Skip List Priority Queue',
       desc: 'Probabilistic index keeps tasks ordered descending by priority.',
-      tag: 'O(log n) Heap/List',
+      tag: 'Priority + FIFO',
       color: 'bg-white',
     },
     {
       num: '04',
       icon: Cpu,
       title: 'Worker Selection',
-      desc: 'Next idle worker claimed; worker status switched to BUSY.',
-      tag: 'Mutex Locked',
+      desc: 'Check core, memory and score limits, then rank idle workers by fit and load.',
+      tag: 'AVL tree',
       color: 'bg-[#FFB52E]',
     },
     {
@@ -168,3 +168,4 @@ export const Architecture: React.FC = () => {
     </section>
   );
 };
+

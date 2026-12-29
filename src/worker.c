@@ -41,9 +41,53 @@ void execute_and_respond(int master_fd, const char *command) {
 }
 
 
+// Live Linux metrics, or a fixed demonstration profile.
+static int cores, ram, score, demo;
+static unsigned long long last_total, last_idle;
+
+static int report(int fd) {
+    int available=ram, load=0;
+    if (!demo) {
+        char line[256];
+        FILE *f=fopen("/proc/meminfo","r");
+        if (!f) return -1;
+        while (fgets(line,sizeof line,f)) {
+            long kb;
+            if (sscanf(line,"MemAvailable: %ld",&kb)==1) available=kb/1024;
+            if (sscanf(line,"MemTotal: %ld",&kb)==1) ram=kb/1024;
+        }
+        fclose(f);
+        f=fopen("/proc/stat","r");
+        if (!f) return -1;
+        unsigned long long u,n,s,i,w,h,k,t;
+        int count=fscanf(f,"cpu %llu %llu %llu %llu %llu %llu %llu %llu",
+                         &u,&n,&s,&i,&w,&h,&k,&t);
+        fclose(f);
+        if (count!=8) return -1;
+        unsigned long long total=u+n+s+i+w+h+k+t, idle=i+w;
+        if (total>last_total && idle>=last_idle && idle-last_idle<=total-last_total)
+            load=100-100*(idle-last_idle)/(total-last_total);
+        last_total=total;
+        last_idle=idle;
+        score=70*(cores<16?cores:16)/16+30*(ram<32768?ram:32768)/32768;
+    }
+    char buf[160];
+    int len=snprintf(buf,sizeof buf,"CAP1 %d %d %d %d %d %d",
+                     cores,ram,available,score,load,demo);
+    return proto_send(fd,buf,len);
+}
+
 int main(int argc, char const *argv[]) {
-    if (argc < 2) {
-        printf("Usage: ./worker <Master_IP>\n");
+    cores=sysconf(_SC_NPROCESSORS_ONLN);
+    if (argc==8 && !strcmp(argv[2],"--cores") && !strcmp(argv[4],"--ram") &&
+        !strcmp(argv[6],"--score")) {
+        cores=atoi(argv[3]);
+        ram=atoi(argv[5]);
+        score=atoi(argv[7]);
+        demo=1;
+    }
+    if ((!demo && argc!=2) || cores<1 || (demo && (ram<1 || score<0 || score>100))) {
+        printf("Usage: ./worker <Master_IP> [--cores N --ram MB --score 0-100]\n");
         return -1;
     }
 
@@ -61,7 +105,8 @@ int main(int argc, char const *argv[]) {
     printf("[WORKER %d] Connected to Master successfully!\n", worker_id);
     printf("[WORKER %d] STATUS: IDLE\n", worker_id);
 
-    char command_buf[MAX_CMD_LEN];
+    if (report(master_fd)) return 1;
+    char command_buf[MAX_CMD_LEN+4];
 
     while (1) {
         /*
@@ -83,10 +128,15 @@ int main(int argc, char const *argv[]) {
             break;
         }
 
+        if (!strcmp(command_buf,"@CAP1?")) {
+            if (report(master_fd)) break;
+            continue;
+        }
+        if (strncmp(command_buf,"RUN ",4)) break;
         printf("[WORKER %d] STATUS: BUSY\n", worker_id);
-        printf("[WORKER %d] Executing: '%s'\n", worker_id, command_buf);
+        printf("[WORKER %d] Executing: '%s'\n", worker_id, command_buf+4);
 
-        execute_and_respond(master_fd, command_buf);
+        execute_and_respond(master_fd, command_buf+4);
 
         printf("[WORKER %d] STATUS: IDLE\n", worker_id);
     }

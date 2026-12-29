@@ -1,3 +1,4 @@
+import { names } from '../resources';
 import React, { useState } from 'react';
 import { 
   Plus, 
@@ -57,7 +58,7 @@ export const TaskQueue: React.FC<TaskQueueProps> = ({
             </span>
           </div>
           <p className="text-sm text-[#555555] font-medium">
-            Tasks are organized and dispatched by priority through the scheduler's Skip List.
+            The Skip List orders tasks by priority. An AVL tree matches each task to an available worker.
           </p>
         </div>
 
@@ -179,7 +180,10 @@ export const TaskQueue: React.FC<TaskQueueProps> = ({
                             {task.command}
                           </code>
                         </div>
-                        {task.description && (
+                        <div className="mt-1 text-xs font-semibold text-emerald-800">
+                            {names[(task.complexity ?? 1)-1]} · {task.min_cpu_cores ?? 1}+ CPU · {task.min_ram_mb ?? 256}+ MB · Score ≥ {task.required_score ?? 0}
+                          </div>
+                          {task.description && (
                           <span className="text-[11px] text-[#555555] font-medium block mt-1">
                             {task.description}
                           </span>

@@ -61,7 +61,7 @@ SkipList *create_skiplist() {
 
     list->level = 0;
 
-    Task dummy_task = {0, -1, ""};
+    Task dummy_task = {.priority=-1};
 
     list->header = create_node(MAX_LEVEL, dummy_task);
 
@@ -195,4 +195,29 @@ void free_skiplist(SkipList *list) {
     free(list->header->forward);
     free(list->header);
     free(list);
+}
+
+/* Scan in descending priority and FIFO tie order. At each level prev
+ * tracks the last visited node with a link at that level. */
+int take_matching(SkipList *list, Task *out,
+                  int (*choose)(const Task *, void *), void *ctx) {
+    pthread_mutex_lock(&lock);
+    SkipNode *prev[MAX_LEVEL+1];
+    for (int i=0; i<=list->level; i++) prev[i]=list->header;
+    for (SkipNode *n=list->header->forward[0]; n; n=n->forward[0]) {
+        int slot=choose(&n->task, ctx);
+        if (slot>=0) {
+            *out=n->task;
+            for (int i=0; i<=list->level && prev[i]->forward[i]==n; i++)
+                prev[i]->forward[i]=n->forward[i];
+            while (list->level && !list->header->forward[list->level]) list->level--;
+            free(n->forward);
+            free(n);
+            pthread_mutex_unlock(&lock);
+            return slot;
+        }
+        for (int i=0; i<=list->level && prev[i]->forward[i]==n; i++) prev[i]=n;
+    }
+    pthread_mutex_unlock(&lock);
+    return -1;
 }

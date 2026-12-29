@@ -1,3 +1,5 @@
+**Start with [START_HERE.md](START_HERE.md) for the updated AVL dispatcher, demo and tests.**
+
 # Distributed Task Scheduler (CS Architecture & Distributed Systems Lab)
 
 A high-performance C-based distributed task scheduler that orchestrates priority-driven workloads across independent worker nodes using POSIX threads, concurrent Skip List queuing, and length-prefixed TCP message framing. Includes a modern neo-brutalist editorial dashboard frontend built to strict reference specifications.

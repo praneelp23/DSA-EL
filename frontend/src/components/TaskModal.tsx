@@ -1,10 +1,12 @@
+import { profiles, names } from '../resources';
+import type { Requirements } from '../types';
 import React, { useState } from 'react';
 import { X, Plus, Terminal, Zap, Shield, Sparkles } from 'lucide-react';
 
 interface TaskModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSubmit: (command: string, priority: number, description: string) => void;
+  onSubmit: (command: string, priority: number, description: string, requirements: Requirements) => void;
 }
 
 const PRESET_COMMANDS = [
@@ -46,6 +48,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   onSubmit,
 }) => {
   const [command, setCommand] = useState('');
+  const [need, setNeed] = useState(profiles[0]);
   const [priority, setPriority] = useState(75);
   const [description, setDescription] = useState('');
 
@@ -54,7 +57,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!command.trim()) return;
-    onSubmit(command.trim(), priority, description.trim() || 'Custom user dispatched task');
+    onSubmit(command.trim(), priority, description.trim() || 'Custom user dispatched task', need);
+    setNeed(profiles[0]);
     setCommand('');
     setDescription('');
     setPriority(75);
@@ -70,7 +74,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-[2px]">
       <div 
-        className="w-full max-w-xl bg-white border-[3px] border-[#111111] rounded-3xl shadow-[8px_8px_0px_#111111] overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+        className="w-full max-w-xl bg-white border-[3px] border-[#111111] rounded-3xl shadow-[8px_8px_0px_#111111] max-h-[92vh] overflow-y-auto animate-in fade-in zoom-in-95 duration-150"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Yellow Header Accent */}
@@ -84,7 +88,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
                 Dispatch New Task
               </h3>
               <p className="text-xs font-semibold text-[#555555]">
-                Insert into Skip List priority queue for immediate worker pickup.
+                Stage a task, then execute it from the queue.
               </p>
             </div>
           </div>
@@ -162,6 +166,31 @@ export const TaskModal: React.FC<TaskModalProps> = ({
             </div>
           </div>
 
+          <fieldset className="rounded-xl border-2 border-black bg-[#FAF9F3] p-4">
+            <legend className="px-2 font-bold text-sm">Processing requirements</legend>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {names.map((name,i) => (
+                <button type="button" key={name} aria-pressed={need.complexity === i+1}
+                  onClick={() => setNeed(profiles[i])}
+                  className="rounded-lg border-2 border-black bg-white py-2 text-xs font-bold aria-pressed:bg-[#B8F2C6]">
+                  {name}
+                </button>
+              ))}
+            </div>
+            <p className="my-3 text-xs">{need.complexity >= 3
+              ? 'Prefer the strongest available match.' : 'Prefer a close fit to keep stronger workers free.'}</p>
+            <div className="grid grid-cols-3 gap-2">
+              {(['min_cpu_cores','min_ram_mb','required_score'] as const).map((key,i) => (
+                <label key={key} className="text-xs font-bold">
+                  {['Min cores','Min RAM (MB)','Min score'][i]}
+                  <input type="number" required min={i===2?0:1} max={[65536,2147483647,100][i]}
+                    className="mt-1 w-full rounded-lg border border-black p-2 bg-white"
+                    value={Number.isNaN(need[key]) ? '' : need[key]}
+                    onChange={e=>setNeed({...need,[key]:e.target.valueAsNumber})} />
+                </label>
+              ))}
+            </div>
+          </fieldset>
           {/* Description Input */}
           <div>
             <label className="block text-xs font-heading font-extrabold uppercase tracking-wider text-[#111111] mb-2">
@@ -190,7 +219,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({
               className="flex items-center gap-2 px-6 py-2.5 bg-[#FFF08A] border-2 border-[#111111] rounded-xl shadow-[4px_4px_0px_#111111] font-heading font-extrabold text-sm text-[#111111] hover:translate-x-[2px] hover:translate-y-[2px] hover:shadow-[2px_2px_0px_#111111] transition-all cursor-pointer"
             >
               <Plus className="w-4 h-4 stroke-[3]" />
-              <span>Queue Task</span>
+              <span>Stage Task</span>
             </button>
           </div>
 
@@ -199,3 +228,4 @@ export const TaskModal: React.FC<TaskModalProps> = ({
     </div>
   );
 };
+

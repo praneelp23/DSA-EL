@@ -9,7 +9,12 @@
 #define MAX_LEVEL 6  // Defines maximum levels for Skip List indexing
 #define MAX_CMD_LEN 2048
 
+typedef struct {
+    int level, cores, ram, score;
+} Requirements;
+
 typedef struct Task {
+    Requirements need;
     int task_id;
     int priority;
     char command[MAX_CMD_LEN];
@@ -27,6 +32,7 @@ typedef struct SkipList {
 
 // Function declarations
 SkipList* create_skiplist();
+int take_matching(SkipList *, Task *, int (*choose)(const Task *, void *), void *);
 void free_skiplist(SkipList *list);
 void insert_task(SkipList *list, Task task);
 int get_next_task(SkipList *list, Task *task);

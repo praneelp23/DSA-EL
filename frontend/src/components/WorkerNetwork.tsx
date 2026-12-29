@@ -115,7 +115,7 @@ export const WorkerNetwork: React.FC<WorkerNetworkProps> = ({
                   </span>
                 </div>
                 <p className="text-xs text-[#555555] font-semibold mt-0.5">
-                  Mutex protected · Level 0..6 dynamic index pruning · Head dequeue
+                  Priority order · AVL worker matching · Backfilling
                 </p>
               </div>
             </div>
@@ -223,11 +223,21 @@ export const WorkerNetwork: React.FC<WorkerNetworkProps> = ({
                   </div>
                 </div>
 
-                {/* Card Footer: Metrics & Toggle */}
+                <div className="my-3 rounded-lg bg-black/5 px-3 py-2 text-xs">
+                    <div className="flex justify-between font-bold">
+                      <span>{worker.demo ? 'Demo' : 'Live'} · {worker.cpu_cores} cores</span>
+                      <span>Score {worker.capability_score}/100</span>
+                    </div>
+                    <div className="my-2 h-2 rounded bg-black/10 overflow-hidden">
+                      <div className="h-full bg-emerald-600" style={{width: (worker.capability_score ?? 0)+'%'}} />
+                    </div>
+                    {worker.available_ram_mb} / {worker.memory_mb} MB available
+                  </div>
+                  {/* Card Footer: Metrics & Toggle */}
                 <div>
                   <div className="flex items-center justify-between text-xs pt-2 border-t border-black/10 mb-3 font-semibold text-[#555555]">
                     <span>Completed: <strong>{worker.tasks_completed}</strong></span>
-                    <span>Load: {isBusy ? `${worker.cpu_usage}%` : '5%'}</span>
+                    <span>Last CPU sample {worker.cpu_usage}%</span>
                   </div>
 
                   <button
@@ -255,3 +265,4 @@ export const WorkerNetwork: React.FC<WorkerNetworkProps> = ({
     </section>
   );
 };
+

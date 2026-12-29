@@ -1,3 +1,5 @@
+import { simulated, match } from './resources';
+import type { Requirements } from './types';
 import React, { useState, useEffect, useRef } from 'react';
 import { Navbar } from './components/Navbar';
 import { Hero } from './components/Hero';
@@ -19,7 +21,7 @@ import { Worker, Task, ExecutionLog } from './types';
 import { Sparkles, Play, Pause, RotateCw, Plus } from 'lucide-react';
 
 export function App() {
-  const [workers, setWorkers] = useState<Worker[]>(INITIAL_WORKERS);
+  const [workers, setWorkers] = useState<Worker[]>(INITIAL_WORKERS.map(simulated));
   const [tasks, setTasks] = useState<Task[]>(INITIAL_TASKS);
   const [logs, setLogs] = useState<ExecutionLog[]>(INITIAL_LOGS);
   const [activeTab, setActiveTab] = useState<string>('overview');
@@ -45,6 +47,10 @@ export function App() {
         task_id: t.task_id,
         command: t.command,
         priority: t.priority,
+        complexity: t.complexity,
+        min_cpu_cores: t.min_cpu_cores,
+        min_ram_mb: t.min_ram_mb,
+        required_score: t.required_score,
         status: t.status,
         worker_id: t.worker_id ?? null,
         created_at: t.created_at || '',
@@ -53,7 +59,7 @@ export function App() {
         duration_ms: t.duration_ms ?? undefined,
         output: t.output ?? undefined,
         exit_code: t.exit_code ?? 0,
-        description: t.worker_id ? `Executed by Worker #${t.worker_id}` : 'Queued in Skip List',
+        description: t.worker_id ? `Executed by Worker #${t.worker_id}` : t.status === 'staged' ? 'Ready to enqueue' : 'Waiting for a compatible idle worker',
       }));
 
       const mappedWorkers: Worker[] = rawWorkers.map((w, idx) => {
@@ -67,8 +73,12 @@ export function App() {
           tasks_completed: w.tasks_completed ?? 0,
           ip: '127.0.0.1',
           port: 8080 + idx + 1,
-          cpu_usage: w.is_busy ? 72 : 12,
-          memory_mb: 256,
+          cpu_usage: w.cpu_usage,
+          memory_mb: w.memory_mb,
+          cpu_cores: w.cpu_cores,
+          available_ram_mb: w.available_ram_mb,
+          capability_score: w.capability_score,
+          demo: w.demo,
           uptime_sec: 60,
         };
       });
@@ -123,26 +133,29 @@ export function App() {
   };
 
   // Add a newly dispatched task
-  const handleDispatchTask = async (command: string, priority: number, description: string) => {
+  const handleDispatchTask = async (command: string, priority: number, description: string, requirements: Requirements) => {
     if (backendConnected) {
       try {
         const res = await fetch('/api/tasks', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ command, priority }),
+          body: JSON.stringify({ command, priority, ...requirements }),
         });
         if (res.ok) {
           await syncFromBackend();
           return;
         }
       } catch {
-        // Fall through to local simulation if backend dropped
+        // Report the failed request without creating a simulated task.
       }
+      window.alert("Submission failed. Check the scheduler connection and requirements.");
+      return;
     }
 
     const newTask: Task = {
       task_id: nextTaskIdRef.current++,
       command,
+      ...requirements,
       priority,
       status: 'staged',
       worker_id: null,
@@ -237,7 +250,7 @@ export function App() {
       memory_mb: 260,
       uptime_sec: 10,
     };
-    setWorkers((prev) => [...prev, newWorker]);
+    setWorkers((prev) => [...prev, simulated(newWorker, prev.length)]);
   };
 
   // Simulation step: dispatch pending task to available worker (only when backend is offline)
@@ -251,11 +264,9 @@ export function App() {
 
       // Skip list ensures highest priority is first
       const sortedPending = [...pendingTasks].sort((a, b) => b.priority - a.priority);
-      const nextTask = sortedPending[0];
-
-      // Find an idle connected worker
-      const idleWorker = workers.find((w) => w.is_connected && !w.is_busy);
-      if (!idleWorker) return;
+      const pair = match(sortedPending, workers);
+      if (!pair) return;
+      const { nextTask, idleWorker } = pair;
 
       // Assign task to worker
       const executionDuration = Math.floor(1800 + Math.random() * 2000);

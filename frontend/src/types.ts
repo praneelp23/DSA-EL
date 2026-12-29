@@ -1,6 +1,13 @@
 export type TaskStatus = 'staged' | 'pending' | 'running' | 'completed' | 'failed';
 
-export interface Task {
+export interface Requirements {
+  complexity: number;
+  min_cpu_cores: number;
+  min_ram_mb: number;
+  required_score: number;
+}
+
+export interface Task extends Partial<Requirements> {
   task_id: number;
   command: string;
   priority: number;
@@ -16,6 +23,10 @@ export interface Task {
 }
 
 export interface Worker {
+  cpu_cores?: number;
+  available_ram_mb?: number;
+  capability_score?: number;
+  demo?: number;
   worker_id: number;
   socket_fd: number;
   is_connected: boolean;

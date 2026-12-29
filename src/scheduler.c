@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,7 +9,15 @@
 #include <netinet/in.h>
 #include <time.h>
 
-#include "skiplist.h"
+#include "avl.h"
+#include <signal.h>
+#include <errno.h>
+
+static pthread_cond_t changed=PTHREAD_COND_INITIALIZER;
+static pthread_cond_t assigned=PTHREAD_COND_INITIALIZER;
+static const Requirements profiles[]={
+    {0}, {1,1,256,0}, {2,4,2048,30}, {3,8,8192,60}, {4,12,16384,80}
+};
 #include "socket.h"
 #include "protocol.h"
 
@@ -35,12 +44,15 @@ typedef struct {
     int active_tasks;
     int active_task_id;
     int disconnect_requested;
+    int ready, cores, ram, available, score, load, demo;
+    Task job;
 } Worker;
 
 typedef struct {
     int task_id;
     int priority;
     char command[MAX_CMD_LEN];
+    Requirements need;
     char status[16]; /* staged, pending, running, completed, failed */
     int worker_id;
     char created_at[32];
@@ -80,11 +92,12 @@ static long elapsed_ms(struct timespec start, struct timespec end) {
            (end.tv_nsec - start.tv_nsec) / 1000000L;
 }
 
-static int record_new_task(const char *command, int priority, const char *initial_status, Task *out_task) {
+static int record_new_task(const char *command, int priority, Requirements need, const char *initial_status, Task *out_task) {
     Task t;
     pthread_mutex_lock(&history_mutex);
     t.task_id = ++global_task_id_counter;
     t.priority = priority;
+    t.need = need;
     strncpy(t.command, command, sizeof(t.command) - 1);
     t.command[sizeof(t.command) - 1] = '\0';
 
@@ -95,6 +108,7 @@ static int record_new_task(const char *command, int priority, const char *initia
     memset(&task_history[idx], 0, sizeof(TaskRecord));
     task_history[idx].task_id = t.task_id;
     task_history[idx].priority = t.priority;
+    task_history[idx].need = need;
     strncpy(task_history[idx].command, t.command, sizeof(task_history[idx].command) - 1);
     strncpy(task_history[idx].status, initial_status, sizeof(task_history[idx].status) - 1);
     task_history[idx].worker_id = -1;
@@ -105,14 +119,17 @@ static int record_new_task(const char *command, int priority, const char *initia
     return t.task_id;
 }
 
-static int stage_task(const char *command, int priority) {
-    return record_new_task(command, priority, "staged", NULL);
+static int stage_task(const char *command, int priority, Requirements need) {
+    return record_new_task(command, priority, need, "staged", NULL);
 }
 
-static int enqueue_task(const char *command, int priority) {
+static int enqueue_task(const char *command, int priority, Requirements need) {
     Task t;
-    int tid = record_new_task(command, priority, "pending", &t);
+    int tid = record_new_task(command, priority, need, "pending", &t);
+    pthread_mutex_lock(&workers_mutex);
     insert_task(queue, t);
+    pthread_cond_signal(&changed);
+    pthread_mutex_unlock(&workers_mutex);
     return tid;
 }
 
@@ -126,6 +143,7 @@ static int execute_staged_tasks(int target_task_id) {
             (target_task_id < 0 || task_history[i].task_id == target_task_id)) {
             strcpy(task_history[i].status, "pending");
             to_insert[count].task_id = task_history[i].task_id;
+            to_insert[count].need = task_history[i].need;
             to_insert[count].priority = task_history[i].priority;
             strncpy(to_insert[count].command, task_history[i].command, MAX_CMD_LEN - 1);
             to_insert[count].command[MAX_CMD_LEN - 1] = '\0';
@@ -134,9 +152,12 @@ static int execute_staged_tasks(int target_task_id) {
     }
     pthread_mutex_unlock(&history_mutex);
 
+    pthread_mutex_lock(&workers_mutex);
     for (int i = 0; i < count; i++) {
         insert_task(queue, to_insert[i]);
     }
+    pthread_cond_signal(&changed);
+    pthread_mutex_unlock(&workers_mutex);
     return count;
 }
 
@@ -200,6 +221,7 @@ int register_worker(int socket_fd) {
         return -1;
     }
 
+    workers[index]=(Worker){0};
     workers[index].worker_id = next_worker_id++;
     workers[index].socket_fd = socket_fd;
     workers[index].is_connected = 1;
@@ -224,45 +246,71 @@ int register_worker(int socket_fd) {
 // 4. UPDATE WORKER STATUS
 // ==========================================
 
-void update_worker_status(int socket_fd, int busy, int task_id) {
-
+/* One owner for matching. Build a bounded AVL snapshot of idle workers
+ * per event. Never hold the registry lock during socket I/O. */
+static void *dispatch(void *unused) {
+    (void)unused;
     pthread_mutex_lock(&workers_mutex);
-
-    for (int i = 0; i < MAX_WORKERS; i++) {
-
-        if (workers[i].is_connected &&
-            workers[i].socket_fd == socket_fd) {
-
-            workers[i].is_busy = busy;
-            workers[i].active_tasks = busy ? 1 : 0;
-            workers[i].active_task_id = busy ? task_id : -1;
-
-            if (!busy) {
-                workers[i].tasks_completed++;
-            }
-
-            break;
+    for (;;) {
+        Candidate nodes[MAX_WORKERS], *root=NULL;
+        for (int i=0;i<MAX_WORKERS;i++) {
+            Worker *w=&workers[i];
+            if (!w->is_connected || !w->ready || w->is_busy || w->disconnect_requested) continue;
+            nodes[i]=(Candidate){.slot=i,.score=w->score,.cores=w->cores,
+                                .ram=w->available,.load=w->load};
+            root=avl_insert(root,&nodes[i]);
         }
+        Task t;
+        int idx=root ? take_matching(queue,&t,select_worker,root) : -1;
+        if (idx<0) {
+            pthread_cond_wait(&changed,&workers_mutex);
+            continue;
+        }
+        Worker *w=&workers[idx];
+        w->job=t;
+        w->is_busy=w->active_tasks=1;
+        w->ready=0;
+        w->active_task_id=t.task_id;
+        mark_task_running(t.task_id,w->worker_id);
+        pthread_cond_broadcast(&assigned);
     }
-
-    pthread_mutex_unlock(&workers_mutex);
+    return NULL;
 }
 
-// ==========================================
-// 5. REMOVE DISCONNECTED WORKER
-// ==========================================
-
-static int is_worker_disconnect_requested(int socket_fd) {
-    int req = 0;
-    pthread_mutex_lock(&workers_mutex);
-    for (int i = 0; i < MAX_WORKERS; i++) {
-        if (workers[i].is_connected && workers[i].socket_fd == socket_fd) {
-            req = workers[i].disconnect_requested;
-            break;
+/* Initial registration is unsolicited. Refresh idle workers every two
+ * seconds and after every result, on the socket's owner thread. */
+static int await_job(Worker *w, Task *out, int initial) {
+    int fd=w->socket_fd;
+    for (;;) {
+        char buf[160];
+        uint32_t len;
+        struct timeval timeout={5,0};
+        setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof timeout);
+        if ((!initial && proto_send(fd,"@CAP1?",6)) ||
+            proto_recv(fd,buf,sizeof buf,&len)) return 0;
+        initial=0;
+        timeout.tv_sec=0;
+        setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof timeout);
+        int c,m,a,s,l,d;
+        if (sscanf(buf,"CAP1 %d %d %d %d %d %d",&c,&m,&a,&s,&l,&d)!=6 ||
+            c<1 || m<1 || a<0 || a>m || s<0 || s>100 || l<0 || l>100) return 0;
+        pthread_mutex_lock(&workers_mutex);
+        w->cores=c; w->ram=m; w->available=a; w->score=s; w->load=l; w->demo=d;
+        w->ready=1;
+        pthread_cond_signal(&changed);
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME,&until);
+        until.tv_sec+=2;
+        while (!w->is_busy && !w->disconnect_requested) {
+            if (pthread_cond_timedwait(&assigned,&workers_mutex,&until)==ETIMEDOUT) break;
         }
+        w->ready=0;
+        int stop=w->disconnect_requested, busy=w->is_busy;
+        if (busy) *out=w->job;
+        pthread_mutex_unlock(&workers_mutex);
+        if (busy) return 1;
+        if (stop) return 0;
     }
-    pthread_mutex_unlock(&workers_mutex);
-    return req;
 }
 
 static int disconnect_worker_by_id(int worker_id) {
@@ -272,13 +320,14 @@ static int disconnect_worker_by_id(int worker_id) {
         if (workers[i].is_connected && workers[i].worker_id == worker_id) {
             workers[i].disconnect_requested = 1;
             fd_to_shutdown = workers[i].socket_fd;
+            shutdown(fd_to_shutdown, SHUT_RDWR);
+            pthread_cond_broadcast(&assigned);
             break;
         }
     }
     pthread_mutex_unlock(&workers_mutex);
 
     if (fd_to_shutdown >= 0) {
-        shutdown(fd_to_shutdown, SHUT_RDWR);
         printf("\n[MASTER] Requested disconnect/termination for Worker %d\n", worker_id);
         return 0;
     }
@@ -395,28 +444,15 @@ void *handle_worker(void *arg) {
     int worker_id = worker_arg->worker_id;
 
     free(worker_arg);
-
-    while (1) {
-
-        if (is_worker_disconnect_requested(worker_fd)) {
-            break;
-        }
-
-        Task current_task;
-
-        // Get highest-priority available task
-
-        if (get_next_task(queue, &current_task) == 0) {
-
-            sleep(1);
-            continue;
-        }
-
-        // Mark worker BUSY
-
-        update_worker_status(worker_fd, 1, current_task.task_id);
-        mark_task_running(current_task.task_id, worker_id);
-
+    Worker *self=NULL;
+    pthread_mutex_lock(&workers_mutex);
+    for (int i=0;i<MAX_WORKERS;i++)
+        if (workers[i].worker_id==worker_id) self=&workers[i];
+    pthread_mutex_unlock(&workers_mutex);
+    Task current_task;
+    int initial=1;
+    while (self && await_job(self,&current_task,initial)) {
+        initial=0;
         struct timespec start_ts, end_ts;
         clock_gettime(CLOCK_MONOTONIC, &start_ts);
 
@@ -429,10 +465,10 @@ void *handle_worker(void *arg) {
          * command payload.  proto_send() loops internally until every
          * byte is written, handling partial TCP sends transparently.
          */
-        if (proto_send(worker_fd,
-                       current_task.command,
-                       (uint32_t)strlen(current_task.command)) != 0) {
-
+        char wire[MAX_CMD_LEN+4];
+        int bytes=snprintf(wire,sizeof wire,"RUN %s",current_task.command);
+        if (proto_send(worker_fd,wire,bytes)!=0) {
+            mark_task_finished(current_task.task_id,0,0,"Command delivery failed");
             printf("[MASTER] Failed to send task to Worker %d\n",
                    worker_id);
 
@@ -468,7 +504,11 @@ void *handle_worker(void *arg) {
             mark_task_finished(current_task.task_id, 1, dur_ms, response_buf);
 
             /* Mark worker IDLE and increment completed count */
-            update_worker_status(worker_fd, 0, -1);
+            pthread_mutex_lock(&workers_mutex);
+            self->is_busy=self->active_tasks=0;
+            self->active_task_id=-1;
+            self->tasks_completed++;
+            pthread_mutex_unlock(&workers_mutex);
 
             printf("[MASTER] Task #%d completed by Worker %d\n",
                    current_task.task_id, worker_id);
@@ -629,7 +669,7 @@ void *cli_handler(void *arg) {
         }
 
       printf("Enter Priority "
-       "(higher number = higher priority): ");
+       "(higher first, optional /level 1-4, e.g. 90/3): ");
 
 fflush(stdout);
 
@@ -640,6 +680,13 @@ if (fgets(priority_input, sizeof(priority_input), stdin) == NULL) {
     break;
 }
 
+int level=1;
+char *suffix=strchr(priority_input,'/');
+if (suffix) {
+    *suffix++=0;
+    level=atoi(suffix);
+    if (level<1 || level>4) { puts("Use level 1 to 4"); continue; }
+}
 long priority_value = strtol(priority_input, &endptr, 10);
 
 /* Check whether a valid integer was entered */
@@ -664,7 +711,8 @@ if (*endptr != '\0' ||
 
 priority = (int)priority_value;
 
-        int new_task_id = enqueue_task(command, priority);
+        // Optional priority syntax: 90/3 for a high-compute job.
+        int new_task_id = enqueue_task(command, priority, profiles[level]);
 
         printf("[MASTER] Queued Task #%d: '%s' "
                "(Priority %d)\n",
@@ -790,6 +838,22 @@ static void handle_http_client(int client_fd) {
         return;
     }
     req[n] = '\0';
+    // Browsers may split POST headers and body into separate packets.
+    if (!strncmp(req,"POST ",5)) {
+        struct timeval limit={3,0};
+        setsockopt(client_fd,SOL_SOCKET,SO_RCVTIMEO,&limit,sizeof limit);
+        while ((size_t)n<sizeof(req)-1) {
+            char *sep=strstr(req,"\r\n\r\n");
+            if (sep) {
+                char *cl=strcasestr(req,"\r\nContent-Length:");
+                if (!cl || cl>sep || (size_t)(req+n-sep-4)>=strtoul(cl+17,NULL,10)) break;
+            }
+            ssize_t got=recv(client_fd,req+n,sizeof(req)-1-n,0);
+            if (got<=0) { close(client_fd); return; }
+            n+=got;
+            req[n]=0;
+        }
+    }
 
     if (strncmp(req, "OPTIONS ", 8) == 0) {
         send_http_response(client_fd, "HTTP/1.1 204 No Content", "application/json", "");
@@ -816,12 +880,13 @@ static void handle_http_client(int client_fd) {
                 first_w = 0;
                 pos += (size_t)snprintf(
                     json + pos, cap - pos,
-                    "{\"worker_id\":%d,\"socket_fd\":%d,\"is_connected\":true,\"is_busy\":%s,\"tasks_completed\":%d,\"active_task_id\":%d}",
+                    "{\"worker_id\":%d,\"socket_fd\":%d,\"is_connected\":true,\"is_busy\":%s,\"tasks_completed\":%d,\"active_task_id\":%d,\"cpu_cores\":%d,\"memory_mb\":%d,\"available_ram_mb\":%d,\"capability_score\":%d,\"cpu_usage\":%d,\"demo\":%d}",
                     workers[i].worker_id,
                     workers[i].socket_fd,
                     workers[i].is_busy ? "true" : "false",
                     workers[i].tasks_completed,
-                    workers[i].active_task_id
+                    workers[i].active_task_id, workers[i].cores, workers[i].ram, workers[i].available,
+                    workers[i].score, workers[i].load, workers[i].demo
                 );
             }
         }
@@ -833,7 +898,7 @@ static void handle_http_client(int client_fd) {
         for (int i = 0; i < task_history_count; i++) {
             if (i > 0) pos += (size_t)snprintf(json + pos, cap - pos, ",");
             TaskRecord *r = &task_history[i];
-            pos += (size_t)snprintf(json + pos, cap - pos, "{\"task_id\":%d,\"priority\":%d,\"command\":\"", r->task_id, r->priority);
+            pos += (size_t)snprintf(json + pos, cap - pos, "{\"task_id\":%d,\"priority\":%d,\"complexity\":%d,\"min_cpu_cores\":%d,\"min_ram_mb\":%d,\"required_score\":%d,\"command\":\"", r->task_id, r->priority, r->need.level,r->need.cores,r->need.ram,r->need.score);
             json_append_escaped(json, cap, &pos, r->command);
             pos += (size_t)snprintf(json + pos, cap - pos, "\",\"status\":\"%s\",", r->status);
             if (r->worker_id >= 0) {
@@ -893,7 +958,19 @@ static void handle_http_client(int client_fd) {
         }
         parse_json_int_field(body, "priority", &prio);
 
-        int tid = stage_task(cmd, prio);
+        int level=1;
+        parse_json_int_field(body,"complexity",&level);
+        Requirements q=profiles[level>=1 && level<=4 ? level : 1];
+        parse_json_int_field(body,"min_cpu_cores",&q.cores);
+        parse_json_int_field(body,"min_ram_mb",&q.ram);
+        parse_json_int_field(body,"required_score",&q.score);
+        if (level<1 || level>4 || q.cores<1 || q.ram<1 || q.score<0 || q.score>100) {
+            send_http_response(client_fd,"HTTP/1.1 400 Bad Request","application/json",
+                               "{\"error\":\"invalid resource requirements\"}");
+            close(client_fd);
+            return;
+        }
+        int tid = stage_task(cmd, prio,q);
         printf("\n[MASTER/HTTP] Staged Task #%d: '%s' (Priority %d)\n", tid, cmd, prio);
         fflush(stdout);
 
@@ -972,6 +1049,10 @@ int main() {
 
     printf("=====================================\n");
 
+    signal(SIGPIPE,SIG_IGN);
+    pthread_t dispatcher;
+    if (pthread_create(&dispatcher,NULL,dispatch,NULL)) return 1;
+    pthread_detach(dispatcher);
     pthread_t listener_thread;
 
     if (pthread_create(&listener_thread,
@@ -985,7 +1066,7 @@ int main() {
 
         free_skiplist(queue);
 
-        return -1;
+        return -1;                                                                                                                                                                                                                                                                                                                                                                                                                              
     }
 
     pthread_detach(listener_thread);

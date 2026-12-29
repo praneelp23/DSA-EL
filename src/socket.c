@@ -45,7 +45,8 @@ int create_server_socket(int port) {
     }
 
     address.sin_family      = AF_INET;
-    address.sin_addr.s_addr = INADDR_ANY;
+    address.sin_addr.s_addr = getenv("SCHEDULER_LOCAL_ONLY")
+        ? htonl(INADDR_LOOPBACK) : INADDR_ANY;
     address.sin_port        = htons(port);
 
     /* FIX-7: return -1 instead of exit() so caller can clean up */
